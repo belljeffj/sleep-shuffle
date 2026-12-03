@@ -14,6 +14,7 @@
 - Bedtime UI: pure black, dim amber text, an extra dimmer below system brightness, orientation lock, touch lock (hold to unlock), and hold-to-confirm for banning an episode.
 - Audio continues with the screen locked, with lock-screen and notification controls.
 - Skip intro / recap uses Jellyfin 10.10+ media segments, or the Intro Skipper plugin's older API.
+- Picks stream quality automatically and leans hard toward never stalling: the original file when the connection has room for it, otherwise a server transcode sized to the measured speed, with a big step down the moment playback stalls. Rules in `../SPEC.md` under Playback; code in `Quality.kt` and `Playback.kt`. Debug builds can fake a slow link with `adb shell setprop debug.sleepshuffle.maxbps 600000` (0 to clear); decisions are logged under the `SleepShuffleQuality` tag.
 - If the phone can't decode the original file, it falls back to a server-transcoded H.264/AAC HLS stream.
 - Works entirely from a game controller, for example on a tablet mirrored to a TV. Controls are in `../SPEC.md` under Platform differences; the key routing is in `Gamepad.kt` and `MainActivity.dispatchKeyEvent`, the focus helpers in `ui/Focus.kt`.
 
