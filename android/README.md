@@ -15,6 +15,7 @@
 - Audio continues with the screen locked, with lock-screen and notification controls.
 - Skip intro / recap uses Jellyfin 10.10+ media segments, or the Intro Skipper plugin's older API.
 - If the phone can't decode the original file, it falls back to a server-transcoded H.264/AAC HLS stream.
+- Works entirely from a game controller, for example on a tablet mirrored to a TV. Controls are in `../SPEC.md` under Platform differences; the key routing is in `Gamepad.kt` and `MainActivity.dispatchKeyEvent`, the focus helpers in `ui/Focus.kt`.
 
 ## Build
 
@@ -26,6 +27,8 @@ echo "sdk.dir=/opt/homebrew/share/android-commandlinetools" > local.properties
 ```
 
 Run these from the `android/` folder.
+
+Branch pushes that touch `android/` are compiled by `.github/workflows/android-build.yml`.
 
 ## Releases and updates
 
