@@ -10,6 +10,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import android.content.pm.ApplicationInfo
+import android.util.Log
 import androidx.media3.exoplayer.upstream.BandwidthMeter
 import cloud.jefflab.sleepshuffle.Quality.Choice
 import androidx.media3.exoplayer.ExoPlayer
@@ -53,6 +55,7 @@ data class NowState(
  * ExoPlayer that lives inside [PlaybackService] (same process).
  */
 object Playback {
+    private const val TAG = "SleepShuffleQuality"
     const val ALL = "ALL"
     const val FADE_MS = 45_000L
     private const val EXTEND_MINUTES = 15
@@ -183,7 +186,7 @@ object Playback {
                 val first = pickNext(emptySet()) ?: throw JellyfinException("Nothing left to shuffle.")
                 val second = pickNext(setOf(first.id))
                 resetQuality()
-                probeBps = client.measureBandwidth()
+                probe()
                 decide(first)
                 second?.let { decide(it) }
                 retries = 0
@@ -275,26 +278,53 @@ object Playback {
         queueJob?.cancel()
     }
 
-    /** Best guess at the connection speed: the live meter once it has data, else the last probe. */
-    private fun bandwidth(): Long {
+    /**
+     * Connection speed. Normally the last speed test, taken while the player wasn't downloading.
+     * After a stall ([pessimistic]), the lower of that and the player's live measurement.
+     */
+    private fun bandwidth(pessimistic: Boolean = false): Long {
         val live = meterBps?.takeIf { meterSamples >= 3 }
         val probe = probeBps
-        return when {
-            live != null && probe != null -> minOf(live, probe)
-            live != null -> live
+        val bps = when {
+            pessimistic && live != null && probe != null -> minOf(live, probe)
             probe != null -> probe
+            live != null -> live
             else -> 2_000_000L // no idea: assume a modest connection
         }
+        return debugCap()?.let { minOf(it, bps) } ?: bps
+    }
+
+    /** Debug builds only: `adb shell setprop debug.sleepshuffle.maxbps 800000` fakes a slow link. */
+    private fun debugCap(): Long? {
+        if (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return null
+        return runCatching {
+            val sp = Class.forName("android.os.SystemProperties")
+            (sp.getMethod("get", String::class.java).invoke(null, "debug.sleepshuffle.maxbps") as String).toLongOrNull()
+        }.getOrNull()?.takeIf { it > 0 }
+    }
+
+    /** Speed test, after waiting (up to 45 s) for the player to stop downloading so they don't compete. */
+    private suspend fun probe() {
+        val p = _player.value
+        if (p != null) withTimeoutOrNull(45_000L) { while (p.isLoading) delay(500) }
+        client.measureBandwidth()?.let { probeBps = it }
+        Log.i(TAG, "speed test: ${probeBps?.let { Quality.mbps(it) }}")
     }
 
     /** Picks and stores the quality for [ep]. Runs before it's queued. */
     private suspend fun decide(ep: Episode) {
         if (ep.id !in sourceBps) sourceBps[ep.id] = client.sourceBitrate(ep.id)
-        choices[ep.id] = Quality.choose(
+        val c = Quality.choose(
             bandwidth(),
             sourceBps[ep.id],
             ceiling,
             directAllowed = directAllowed && ep.id !in mustTranscode,
+        )
+        choices[ep.id] = c
+        Log.i(
+            TAG,
+            "${ep.code}: ${Quality.describe(c)} (link ${Quality.mbps(bandwidth())}, file " +
+                "${sourceBps[ep.id]?.let { Quality.mbps(it) } ?: "?"}, ceiling $ceiling, direct $directAllowed)",
         )
     }
 
@@ -353,12 +383,24 @@ object Playback {
         val now = System.currentTimeMillis()
         if (ceiling > 0 && now - lastStallMs > 10 * 60_000L) ceiling--
         if (!directAllowed && now - lastStallMs > 20 * 60_000L) directAllowed = true
-        client.measureBandwidth()?.let { probeBps = it }
-        decide(next)
+        decide(next) // last known speed, so "Next" never waits on a speed test
         val p2 = _player.value ?: return
         if (_state.value.phase != Phase.Playing) return
         if (p2.mediaItemCount - p2.currentMediaItemIndex >= 2) return
         p2.addMediaItem(buildItem(next))
+        scope.launch { recheckQueued(next) }
+    }
+
+    /** Fresh speed test once the buffer is full; swaps the queued episode's quality if it changed. */
+    private suspend fun recheckQueued(ep: Episode) {
+        val before = choices[ep.id]
+        probe()
+        decide(ep)
+        if (choices[ep.id] == before) return
+        val p = _player.value ?: return
+        val idx = (0 until p.mediaItemCount).firstOrNull { p.getMediaItemAt(it).mediaId == ep.id } ?: return
+        if (idx <= p.currentMediaItemIndex) return // already playing: leave it alone
+        p.replaceMediaItem(idx, buildItem(ep))
     }
 
     /**
@@ -370,7 +412,7 @@ object Playback {
         val id = p.currentMediaItem?.mediaId ?: return
         val now = System.currentTimeMillis()
         lastStallMs = now
-        val fit = Quality.rungFor(bandwidth())
+        val fit = Quality.rungFor(bandwidth(pessimistic = true))
         val next = when (val c = choices[id]) {
             is Choice.Transcode -> maxOf(c.rung + 2, fit)
             else -> {
@@ -385,6 +427,7 @@ object Playback {
         if (current is Choice.Transcode && current.rung >= Quality.lowest) return // nothing lower to go to
         ceiling = maxOf(ceiling, next)
         choices[id] = Choice.Transcode(next)
+        Log.i(TAG, "stall: now ${Quality.describe(choices[id])} (live ${meterBps?.let { Quality.mbps(it) }})")
         rebuildQueue()
     }
 
