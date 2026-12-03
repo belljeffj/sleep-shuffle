@@ -186,14 +186,71 @@ class JellyfinClient(private val prefs: Prefs) {
             "&deviceId=${prefs.deviceId}&api_key=${Uri.encode(prefs.token)}"
     }
 
-    /** Fallback when the phone can't decode the original: an H.264/AAC stream made by the server. */
-    fun hlsUrl(ep: Episode, playSessionId: String): String {
+    /**
+     * A server-made H.264/AAC HLS stream at one rung of [Quality.ladder]. Used when the
+     * connection is too slow for the original, or the device can't decode it.
+     */
+    fun hlsUrl(ep: Episode, playSessionId: String, rung: Quality.Rung): String {
         val b = baseOrThrow()
         return "$b/Videos/${ep.id}/master.m3u8?mediaSourceId=${ep.id}" +
             "&deviceId=${prefs.deviceId}&playSessionId=$playSessionId" +
             "&videoCodec=h264&audioCodec=aac&maxAudioChannels=2" +
-            "&videoBitrate=6000000&audioBitrate=192000&segmentContainer=ts" +
-            "&api_key=${Uri.encode(prefs.token)}"
+            "&videoBitrate=${rung.videoBps}&audioBitrate=${rung.audioBps}&maxHeight=${rung.maxHeight}" +
+            "&segmentContainer=ts&enableAdaptiveBitrateStreaming=false" +
+            "&ApiKey=${Uri.encode(prefs.token)}"
+    }
+
+    /** The original file's bitrate in bits per second, or null if the server doesn't say. */
+    suspend fun sourceBitrate(itemId: String): Long? = try {
+        get("/Items/$itemId/PlaybackInfo?userId=${prefs.userId}")
+            .optJSONArray("MediaSources")?.optJSONObject(0)?.optLong("Bitrate")?.takeIf { it > 0 }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Measures download speed from the server with Jellyfin's bitrate test (a block of random
+     * bytes). Starts small and repeats bigger on a fast link so the number is meaningful.
+     * Never runs longer than about 6 seconds. Returns bits per second, or null on failure.
+     */
+    suspend fun measureBandwidth(): Long? = withContext(Dispatchers.IO) {
+        val b = base ?: return@withContext null
+        var size = 500_000
+        var result: Long? = null
+        for (attempt in 0 until 2) {
+            val (bytes, ms) = timedDownload("$b/Playback/BitrateTest?size=$size", deadlineMs = 3_000) ?: break
+            if (bytes <= 0 || ms <= 0) break
+            result = bytes * 8L * 1000L / ms
+            if (ms > 700) break // slow enough that this sample is already accurate
+            size = 5_000_000
+        }
+        result
+    }
+
+    private fun timedDownload(url: String, deadlineMs: Long): Pair<Long, Long>? {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = 3000
+            conn.readTimeout = deadlineMs.toInt()
+            conn.setRequestProperty("Authorization", authHeader())
+            val start = System.nanoTime()
+            if (conn.responseCode !in 200..299) return null
+            var total = 0L
+            val buf = ByteArray(64 * 1024)
+            conn.inputStream.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if ((System.nanoTime() - start) / 1_000_000 > deadlineMs) break
+                }
+            }
+            total to ((System.nanoTime() - start) / 1_000_000).coerceAtLeast(1)
+        } catch (e: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun artworkUrl(seriesId: String): String? {

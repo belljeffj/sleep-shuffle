@@ -617,7 +617,8 @@ private fun Controls(
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "${formatDuration(position)} / ${formatDuration(duration)}",
+                    "${formatDuration(position)} / ${formatDuration(duration)}" +
+                        if (s.quality.isNotEmpty()) "  ·  ${s.quality}" else "",
                     color = Pal.Faint,
                     fontSize = 14.sp,
                     modifier = Modifier.weight(1f),

@@ -2,6 +2,7 @@ package cloud.jefflab.sleepshuffle
 
 import android.graphics.Color
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
@@ -33,6 +34,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             SleepTheme { App(this) }
         }
+        // Android eats the first D-pad press after touch to leave touch mode, so the app never
+        // sees it. Treat leaving touch mode as picking up the controller.
+        window.decorView.viewTreeObserver.addOnTouchModeChangeListener { inTouch ->
+            if (!inTouch) Gamepad.active.value = true
+        }
     }
 
     /** Keys whose press was consumed by Gamepad handling; their repeats and release are swallowed too. */
@@ -53,6 +59,7 @@ class MainActivity : ComponentActivity() {
         if (!Gamepad.isControllerKey(event)) return super.dispatchKeyEvent(event)
         val e = Gamepad.normalize(event, Playback.prefs.swapAB)
         val code = e.keyCode
+        Log.d("SleepShuffleKeys", "${KeyEvent.keyCodeToString(code)} action=${e.action} rep=${e.repeatCount} active=${Gamepad.active.value} swallowed=$swallowed hook=${Gamepad.interceptor != null}")
 
         if (code in swallowed) {
             if (e.action == KeyEvent.ACTION_UP) swallowed.remove(code)

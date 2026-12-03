@@ -10,6 +10,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import androidx.media3.exoplayer.upstream.BandwidthMeter
+import cloud.jefflab.sleepshuffle.Quality.Choice
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -42,6 +44,8 @@ data class NowState(
     /** 0 = not fading, 1 = fully faded. Drives volume and screen darkness. */
     val fade: Float = 0f,
     val segments: List<Segment> = emptyList(),
+    /** What's streaming now, e.g. "Original quality" or "540p · 1.3 Mbps". */
+    val quality: String = "",
 )
 
 /**
@@ -72,7 +76,29 @@ object Playback {
     private var selection: List<Show> = emptyList()
     private val pools = mutableMapOf<String, List<Episode>>()
     private val episodesById = mutableMapOf<String, Episode>()
-    private val hlsItems = mutableSetOf<String>()
+    /** Items that must be transcoded because the device can't play the original. */
+    private val mustTranscode = mutableSetOf<String>()
+
+    // ---- quality (see Quality.kt) ----
+    private val choices = mutableMapOf<String, Choice>()
+    private val sourceBps = mutableMapOf<String, Long?>()
+    private var probeBps: Long? = null
+    private var meterBps: Long? = null
+    private var meterSamples = 0
+    /** Best rung allowed right now; raised (made worse) by stalls, relaxed between episodes. */
+    private var ceiling = 0
+    private var directAllowed = true
+    private var lastStallMs = 0L
+    private var lastJumpMs = 0L
+    private var lastReloadMs = 0L
+    private var stallJob: Job? = null
+    private var queueJob: Job? = null
+
+    /** Fed by the player's bandwidth meter in PlaybackService. */
+    val bandwidthListener = BandwidthMeter.EventListener { _, _, bitrateEstimate ->
+        meterSamples++
+        meterBps = bitrateEstimate
+    }
     private val playSessions = mutableMapOf<String, String>()
     private var retries = 0
     private var startJob: Job? = null
@@ -156,7 +182,10 @@ object Playback {
                     ?: throw JellyfinException("The player didn't start. Try again.")
                 val first = pickNext(emptySet()) ?: throw JellyfinException("Nothing left to shuffle.")
                 val second = pickNext(setOf(first.id))
-                hlsItems.clear()
+                resetQuality()
+                probeBps = client.measureBandwidth()
+                decide(first)
+                second?.let { decide(it) }
                 retries = 0
                 p.volume = 1f
                 p.setMediaItems(listOfNotNull(first, second).map { buildItem(it) }, 0, 0L)
@@ -164,6 +193,7 @@ object Playback {
                 p.play()
                 _state.update { it.copy(phase = Phase.Playing, message = null) }
                 onBecameCurrent(first)
+                publishQuality()
                 applyTimer(timer, remember = false)
                 startTicker()
             } catch (e: CancellationException) {
@@ -206,7 +236,7 @@ object Playback {
         }
         val sessions = playSessions.values.toList()
         playSessions.clear()
-        hlsItems.clear()
+        resetQuality()
         scope.launch { sessions.forEach { client.stopEncoding(it) } }
         releaseController()
     }
@@ -233,12 +263,64 @@ object Playback {
         )
     }
 
+    private fun resetQuality() {
+        mustTranscode.clear()
+        choices.clear()
+        ceiling = 0
+        directAllowed = true
+        lastStallMs = 0L
+        meterSamples = 0
+        meterBps = null
+        stallJob?.cancel()
+        queueJob?.cancel()
+    }
+
+    /** Best guess at the connection speed: the live meter once it has data, else the last probe. */
+    private fun bandwidth(): Long {
+        val live = meterBps?.takeIf { meterSamples >= 3 }
+        val probe = probeBps
+        return when {
+            live != null && probe != null -> minOf(live, probe)
+            live != null -> live
+            probe != null -> probe
+            else -> 2_000_000L // no idea: assume a modest connection
+        }
+    }
+
+    /** Picks and stores the quality for [ep]. Runs before it's queued. */
+    private suspend fun decide(ep: Episode) {
+        if (ep.id !in sourceBps) sourceBps[ep.id] = client.sourceBitrate(ep.id)
+        choices[ep.id] = Quality.choose(
+            bandwidth(),
+            sourceBps[ep.id],
+            ceiling,
+            directAllowed = directAllowed && ep.id !in mustTranscode,
+        )
+    }
+
+    /** The stored choice, pushed down if a stall has since lowered the ceiling. */
+    private fun choiceFor(id: String): Choice {
+        val c = choices[id] ?: Choice.Transcode(Quality.rungFor(bandwidth(), ceiling))
+        val fixed = when (c) {
+            Choice.Direct -> if (directAllowed && id !in mustTranscode) c else Choice.Transcode(Quality.rungFor(bandwidth(), ceiling))
+            is Choice.Transcode -> if (c.rung < ceiling) Choice.Transcode(ceiling) else c
+        }
+        choices[id] = fixed
+        return fixed
+    }
+
     private fun buildItem(ep: Episode): MediaItem {
-        val hls = ep.id in hlsItems
-        val uri = if (hls) {
-            val session = playSessions.getOrPut(ep.id) { UUID.randomUUID().toString().replace("-", "") }
-            client.hlsUrl(ep, session)
+        val choice = choiceFor(ep.id)
+        val hls = choice is Choice.Transcode
+        val uri = if (choice is Choice.Transcode) {
+            // A new session per rung, so the server starts a fresh transcode at the new size.
+            val old = playSessions[ep.id]
+            val session = UUID.randomUUID().toString().replace("-", "")
+            playSessions[ep.id] = session
+            if (old != null) scope.launch { client.stopEncoding(old) }
+            client.hlsUrl(ep, session, Quality.ladder[choice.rung])
         } else {
+            playSessions.remove(ep.id)?.let { old -> scope.launch { client.stopEncoding(old) } }
             client.directUrl(ep)
         }
         val meta = MediaMetadata.Builder()
@@ -256,10 +338,59 @@ object Playback {
     }
 
     private fun ensureNextQueued() {
+        if (queueJob?.isActive == true) return
+        queueJob = scope.launch { queueNext() }
+    }
+
+    /**
+     * Queues the episode after this one. This is the only place quality can go back up:
+     * a fresh speed test, and the stall ceiling eases if things have been smooth for a while.
+     */
+    private suspend fun queueNext() {
         val p = _player.value ?: return
         if (p.mediaItemCount - p.currentMediaItemIndex >= 2) return
         val next = pickNext(emptySet()) ?: return
-        p.addMediaItem(buildItem(next))
+        val now = System.currentTimeMillis()
+        if (ceiling > 0 && now - lastStallMs > 10 * 60_000L) ceiling--
+        if (!directAllowed && now - lastStallMs > 20 * 60_000L) directAllowed = true
+        client.measureBandwidth()?.let { probeBps = it }
+        decide(next)
+        val p2 = _player.value ?: return
+        if (_state.value.phase != Phase.Playing) return
+        if (p2.mediaItemCount - p2.currentMediaItemIndex >= 2) return
+        p2.addMediaItem(buildItem(next))
+    }
+
+    /**
+     * Playback stalled: drop quality hard, right away, and keep the position. Original file
+     * goes to a transcode at half the measured speed; a transcode drops at least two rungs.
+     */
+    private fun onStall() {
+        val p = _player.value ?: return
+        val id = p.currentMediaItem?.mediaId ?: return
+        val now = System.currentTimeMillis()
+        lastStallMs = now
+        val fit = Quality.rungFor(bandwidth())
+        val next = when (val c = choices[id]) {
+            is Choice.Transcode -> maxOf(c.rung + 2, fit)
+            else -> {
+                directAllowed = false
+                var r = maxOf(fit, 1)
+                val src = sourceBps[id]
+                if (src != null) while (r < Quality.lowest && Quality.ladder[r].totalBps >= src) r++
+                r
+            }
+        }.coerceAtMost(Quality.lowest)
+        val current = choices[id]
+        if (current is Choice.Transcode && current.rung >= Quality.lowest) return // nothing lower to go to
+        ceiling = maxOf(ceiling, next)
+        choices[id] = Choice.Transcode(next)
+        rebuildQueue()
+    }
+
+    private fun publishQuality() {
+        val id = _player.value?.currentMediaItem?.mediaId
+        _state.update { it.copy(quality = Quality.describe(id?.let { choices[it] })) }
     }
 
     private fun onBecameCurrent(ep: Episode) {
@@ -301,14 +432,44 @@ object Playback {
                 p.removeMediaItems(0, idx)
             }
             retries = 0
+            lastJumpMs = System.currentTimeMillis()
             onBecameCurrent(ep)
+            publishQuality()
             ensureNextQueued()
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            lastJumpMs = System.currentTimeMillis()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val p = _player.value ?: return
+            stallJob?.cancel()
+            if (playbackState != Player.STATE_BUFFERING || !p.playWhenReady) return
+            if (_state.value.phase != Phase.Playing) return
+            val now = System.currentTimeMillis()
+            // A mid-episode stall counts after 1.5 s. Loading after a seek, a new episode or a
+            // quality change gets longer, since the server may be starting a transcode.
+            val grace = when {
+                now - lastReloadMs < 20_000L -> 15_000L
+                now - lastJumpMs < 5_000L -> 8_000L
+                else -> 1_500L
+            }
+            stallJob = scope.launch {
+                delay(grace)
+                val q = _player.value ?: return@launch
+                if (q.playbackState == Player.STATE_BUFFERING && q.playWhenReady) onStall()
+            }
         }
 
         override fun onTracksChanged(tracks: Tracks) {
             val p = _player.value ?: return
             val id = p.currentMediaItem?.mediaId ?: return
-            if (id in hlsItems) return
+            if (choices[id] is Choice.Transcode) return
             val badAudio = tracks.containsType(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSupported(C.TRACK_TYPE_AUDIO)
             val badVideo = tracks.containsType(C.TRACK_TYPE_VIDEO) && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)
             if (badAudio || badVideo) reloadCurrent(useHls = true)
@@ -342,6 +503,14 @@ object Playback {
         }
         if (error.errorCode in formatErrors) {
             reloadCurrent(useHls = true)
+        } else if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+        ) {
+            // A connection that times out is treated like a stall: same server, lower quality.
+            scope.launch {
+                runCatching { client.resolveBase(force = true) }
+                onStall()
+            }
         } else {
             // Probably the network: maybe we left home Wi-Fi. Re-pick LAN vs Tailscale and resume.
             scope.launch {
@@ -359,7 +528,19 @@ object Playback {
     private fun reloadCurrent(useHls: Boolean) {
         val p = _player.value ?: return
         val currentId = p.currentMediaItem?.mediaId ?: return
-        if (useHls) hlsItems.add(currentId)
+        if (useHls) {
+            mustTranscode.add(currentId)
+            if (choices[currentId] !is Choice.Transcode) {
+                choices[currentId] = Choice.Transcode(Quality.rungFor(bandwidth(), ceiling))
+            }
+        }
+        rebuildQueue()
+    }
+
+    /** Rebuilds the queue with the current quality choices, keeping the position. */
+    private fun rebuildQueue() {
+        val p = _player.value ?: return
+        lastReloadMs = System.currentTimeMillis()
         val idx = p.currentMediaItemIndex
         val pos = p.currentPosition
         val rebuilt = (0 until p.mediaItemCount).mapNotNull { i ->
@@ -369,6 +550,7 @@ object Playback {
         p.setMediaItems(rebuilt, idx.coerceAtMost(rebuilt.size - 1), pos)
         p.prepare()
         p.play()
+        publishQuality()
     }
 
     // ---- controls -------------------------------------------------------------------
@@ -390,8 +572,15 @@ object Playback {
 
     fun nextRandom() {
         val p = _player.value ?: return
-        ensureNextQueued()
-        if (p.hasNextMediaItem()) p.seekToNextMediaItem()
+        if (p.hasNextMediaItem()) {
+            p.seekToNextMediaItem()
+            return
+        }
+        scope.launch {
+            queueJob?.join()
+            queueNext()
+            _player.value?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
+        }
     }
 
     fun banCurrent() {
