@@ -1,8 +1,7 @@
 package cloud.jefflab.sleepshuffle.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +23,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,12 +54,19 @@ fun TimerSheet(current: TimerSpec, onPick: (TimerSpec) -> Unit, onClose: () -> U
         clockMinutes = ((clockMinutes + delta) % 1440 + 1440) % 1440
     }
 
+    // Controller: open on whichever option is in effect now.
+    val start = remember { FocusRequester() }
+    FocusWhenPad(start)
+    fun startIf(match: Boolean): Modifier = if (match) Modifier.focusRequester(start) else Modifier
+    val presetMinutes = (current as? TimerSpec.Minutes)?.minutes?.takeIf { it in PRESET_MINUTES }
+
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.97f))
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { }
-            .systemBarsPadding(),
+            .pointerInput(Unit) { detectTapGestures { } } // swallow taps meant for the screen behind
+            .systemBarsPadding()
+            .trapFocus(),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Column(
@@ -74,7 +83,7 @@ fun TimerSheet(current: TimerSpec, onPick: (TimerSpec) -> Unit, onClose: () -> U
                 PRESET_MINUTES.forEach { m ->
                     BigButton(
                         "$m",
-                        Modifier.weight(1f),
+                        Modifier.weight(1f).then(startIf(presetMinutes == m)),
                         minHeight = 64.dp,
                         selected = current == TimerSpec.Minutes(m),
                     ) { onPick(TimerSpec.Minutes(m)) }
@@ -92,7 +101,12 @@ fun TimerSheet(current: TimerSpec, onPick: (TimerSpec) -> Unit, onClose: () -> U
                     modifier = Modifier.weight(1.4f),
                 )
                 BigButton("+5", Modifier.weight(1f), minHeight = 64.dp) { custom = (custom + 5).coerceAtMost(600) }
-                BigButton("Set", Modifier.weight(1.2f), minHeight = 64.dp, emphasis = true) {
+                BigButton(
+                    "Set",
+                    Modifier.weight(1.2f).then(startIf(current is TimerSpec.Minutes && presetMinutes == null)),
+                    minHeight = 64.dp,
+                    emphasis = true,
+                ) {
                     onPick(TimerSpec.Minutes(custom))
                 }
             }
@@ -103,7 +117,7 @@ fun TimerSheet(current: TimerSpec, onPick: (TimerSpec) -> Unit, onClose: () -> U
                 listOf(1, 2, 3).forEach { n ->
                     BigButton(
                         if (n == 1) "1 ep" else "$n eps",
-                        Modifier.weight(1f),
+                        Modifier.weight(1f).then(startIf(current == TimerSpec.Episodes(n))),
                         minHeight = 64.dp,
                         selected = current == TimerSpec.Episodes(n),
                     ) { onPick(TimerSpec.Episodes(n)) }
@@ -128,14 +142,18 @@ fun TimerSheet(current: TimerSpec, onPick: (TimerSpec) -> Unit, onClose: () -> U
             Spacer(Modifier.height(8.dp))
             BigButton(
                 "Stop at ${formatClock(clockMinutes / 60, clockMinutes % 60)}",
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().then(startIf(current is TimerSpec.Clock)),
                 minHeight = 64.dp,
                 emphasis = true,
             ) { onPick(TimerSpec.Clock(clockMinutes / 60, clockMinutes % 60)) }
 
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BigButton("No timer", Modifier.weight(1f), selected = current == TimerSpec.Off) {
+                BigButton(
+                    "No timer",
+                    Modifier.weight(1f).then(startIf(current == TimerSpec.Off || current is TimerSpec.Episodes && current.count !in 1..3)),
+                    selected = current == TimerSpec.Off,
+                ) {
                     onPick(TimerSpec.Off)
                 }
                 BigButton("Close", Modifier.weight(1f)) { onClose() }

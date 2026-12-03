@@ -3,6 +3,7 @@ package cloud.jefflab.sleepshuffle.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -24,7 +26,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -33,6 +39,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cloud.jefflab.sleepshuffle.Gamepad
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -79,13 +87,28 @@ fun BigButton(
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(20.dp)
-    val strong = emphasis || selected
+    var focused by remember { mutableStateOf(false) }
+    val ring = focused && padActive()
+    val strong = emphasis || selected || ring
     Box(
         modifier
             .heightIn(min = minHeight)
             .clip(shape)
             .background(if (strong) Pal.FillStrong else Pal.Fill)
-            .border(if (selected) 2.dp else 1.dp, if (strong) Pal.LineStrong else Pal.Line, shape)
+            .border(
+                when {
+                    ring -> 3.dp
+                    selected -> 2.dp
+                    else -> 1.dp
+                },
+                when {
+                    ring -> Pal.Amber
+                    strong -> Pal.LineStrong
+                    else -> Pal.Line
+                },
+                shape,
+            )
+            .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
@@ -131,39 +154,73 @@ fun HoldButton(
     onConfirmed: () -> Unit,
 ) {
     var progress by remember { mutableFloatStateOf(0f) }
+    var focused by remember { mutableStateOf(false) }
+    val ring = focused && padActive()
     val scope = rememberCoroutineScope()
     val confirm by rememberUpdatedState(onConfirmed)
+    var keyHold by remember { mutableStateOf<Job?>(null) }
     val shape = RoundedCornerShape(20.dp)
+
+    fun startHold(fromKey: Boolean): Job = scope.launch {
+        val start = System.currentTimeMillis()
+        while (true) {
+            progress = ((System.currentTimeMillis() - start).toFloat() / holdMs).coerceAtMost(1f)
+            if (progress >= 1f) {
+                // The button is usually gone after this, so its release mustn't click whatever gets focus next.
+                if (fromKey) Gamepad.swallowSelectRelease = true
+                confirm()
+                break
+            }
+            delay(16)
+        }
+    }
+
+    fun stopHold() {
+        keyHold?.cancel()
+        keyHold = null
+        progress = 0f
+    }
+
     Box(
         modifier
             .heightIn(min = 72.dp)
             .clip(shape)
             .background(Pal.Fill)
             .drawBehind { drawRect(Pal.FillStrong, size = Size(size.width * progress, size.height)) }
-            .border(1.dp, Pal.LineStrong, shape)
+            .border(if (ring) 3.dp else 1.dp, if (ring) Pal.Amber else Pal.LineStrong, shape)
             .pointerInput(Unit) {
                 detectTapGestures(onPress = {
-                    val job = scope.launch {
-                        val start = System.currentTimeMillis()
-                        while (true) {
-                            progress = ((System.currentTimeMillis() - start).toFloat() / holdMs).coerceAtMost(1f)
-                            if (progress >= 1f) {
-                                confirm()
-                                break
-                            }
-                            delay(16)
-                        }
-                    }
+                    val job = startHold(fromKey = false)
                     tryAwaitRelease()
                     job.cancel()
                     progress = 0f
                 })
-            },
+            }
+            // Controller: hold A (or Enter) on the focused button.
+            .onFocusChanged {
+                focused = it.isFocused
+                if (!it.isFocused) stopHold()
+            }
+            .onKeyEvent { e ->
+                if (!e.isSelect()) return@onKeyEvent false
+                when (e.type) {
+                    KeyEventType.KeyDown -> {
+                        if (keyHold?.isActive != true) keyHold = startHold(fromKey = true)
+                        true
+                    }
+                    KeyEventType.KeyUp -> {
+                        stopHold()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .focusable(),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            color = Pal.AmberDim,
+            color = if (ring) Pal.Amber else Pal.AmberDim,
             fontSize = 19.sp,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(12.dp),
@@ -173,12 +230,17 @@ fun HoldButton(
 
 @Composable
 fun TextLink(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val ring = focused && padActive()
+    val shape = RoundedCornerShape(12.dp)
     Text(
         text,
-        color = Pal.AmberDim,
+        color = if (ring) Pal.Amber else Pal.AmberDim,
         fontSize = 17.sp,
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(shape)
+            .then(if (ring) Modifier.border(3.dp, Pal.Amber, shape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
     )

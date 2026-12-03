@@ -2,6 +2,8 @@ package cloud.jefflab.sleepshuffle
 
 import android.graphics.Color
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -31,6 +33,54 @@ class MainActivity : ComponentActivity() {
         setContent {
             SleepTheme { App(this) }
         }
+    }
+
+    /** Keys whose press was consumed by Gamepad handling; their repeats and release are swallowed too. */
+    private val swallowed = mutableSetOf<Int>()
+
+    override fun onResume() {
+        super.onResume()
+        // Launched with a controller attached (e.g. docked to the TV): show focus straight away.
+        if (Gamepad.controllerConnected()) Gamepad.active.value = true
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) Gamepad.active.value = false
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!Gamepad.isControllerKey(event)) return super.dispatchKeyEvent(event)
+        val e = Gamepad.normalize(event, Playback.prefs.swapAB)
+        val code = e.keyCode
+
+        if (code in swallowed) {
+            if (e.action == KeyEvent.ACTION_UP) swallowed.remove(code)
+            return true
+        }
+
+        if (code == Gamepad.SELECT && e.action == KeyEvent.ACTION_UP && Gamepad.swallowSelectRelease) {
+            Gamepad.swallowSelectRelease = false
+            return true
+        }
+
+        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+            val wasActive = Gamepad.active.value
+            Gamepad.active.value = true
+            // The first controller press after touch only brings up the focus highlight.
+            if (Gamepad.interceptor?.invoke(e) == true || !wasActive) {
+                swallowed += code
+                return true
+            }
+        }
+
+        val handled = super.dispatchKeyEvent(e)
+        if (code == Gamepad.BACK) {
+            if (!handled && e.action == KeyEvent.ACTION_UP) onBackPressedDispatcher.onBackPressed()
+            return true
+        }
+        // Report every controller button as handled so Android doesn't send a second, fallback key.
+        return handled || KeyEvent.isGamepadButton(event.keyCode)
     }
 }
 

@@ -32,6 +32,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,7 +61,11 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
     var window by remember { mutableIntStateOf(prefs.recentWindow) }
     var banned by remember { mutableStateOf(prefs.banned) }
 
+    var swapAB by remember { mutableStateOf(prefs.swapAB) }
+
     BackHandler { onBack() }
+    val doneFocus = remember { FocusRequester() }
+    FocusWhenPad(doneFocus)
 
     LaunchedEffect(Unit) {
         try {
@@ -94,7 +101,7 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Settings", color = Pal.Amber, fontSize = 24.sp, modifier = Modifier.weight(1f))
-                TextLink("Done", onClick = onBack)
+                TextLink("Done", Modifier.focusRequester(doneFocus), onClick = onBack)
             }
 
             // ---- Shows
@@ -169,6 +176,27 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
                 }
             }
 
+            // ---- Controller
+            Spacer(Modifier.height(24.dp))
+            Label("Game controller")
+            BigButton(
+                "Swap A and B",
+                Modifier.fillMaxWidth(),
+                sub = if (swapAB) "On: B selects, A goes back" else "Off: A selects, B goes back",
+                minHeight = 60.dp,
+                fontSize = 18.sp,
+                selected = swapAB,
+            ) {
+                swapAB = !swapAB
+                prefs.swapAB = swapAB
+            }
+            Text(
+                "Turn this on if your controller is in a Nintendo layout and A and B feel backwards.",
+                color = Pal.Faint,
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+
             // ---- Server
             Spacer(Modifier.height(24.dp))
             Label("Server")
@@ -218,14 +246,21 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
 @Composable
 private fun ShowRow(name: String, on: Boolean, onClick: () -> Unit) {
     val shape = RoundedCornerShape(16.dp)
+    var focused by remember { mutableStateOf(false) }
+    val ring = focused && padActive()
     Row(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
             .heightIn(min = 60.dp)
             .clip(shape)
-            .background(if (on) Pal.FillStrong else Pal.Fill)
-            .border(if (on) 2.dp else 1.dp, if (on) Pal.LineStrong else Pal.Line, shape)
+            .background(if (on || ring) Pal.FillStrong else Pal.Fill)
+            .border(
+                if (ring) 3.dp else if (on) 2.dp else 1.dp,
+                if (ring) Pal.Amber else if (on) Pal.LineStrong else Pal.Line,
+                shape,
+            )
+            .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

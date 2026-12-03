@@ -97,6 +97,11 @@ class Prefs(context: Context) {
         get() = sp.getInt("dimLevel", 1)
         set(v) = sp.edit().putInt("dimLevel", v).apply()
 
+    /** Controller: B selects and A goes back (Nintendo layout) instead of A selects, B back. */
+    var swapAB: Boolean
+        get() = sp.getBoolean("swapAB", false)
+        set(v) = sp.edit().putBoolean("swapAB", v).apply()
+
     fun signOut() {
         sp.edit().remove("token").remove("userId").remove("userName").apply()
     }

@@ -1,6 +1,8 @@
 package cloud.jefflab.sleepshuffle.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -12,6 +14,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
@@ -19,6 +23,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,11 +32,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cloud.jefflab.sleepshuffle.Gamepad
 import cloud.jefflab.sleepshuffle.Playback
 import kotlinx.coroutines.launch
 
@@ -52,6 +71,11 @@ fun fieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
     unfocusedContainerColor = Pal.Bg,
 )
 
+/**
+ * Text field. With a controller, the field is first a stop on the D-pad path like any button:
+ * A starts typing (and opens the keyboard), B or the keyboard's Done stops. That way moving
+ * through a screen never pops the keyboard up by accident. Touch works as a normal text field.
+ */
 @Composable
 fun Field(
     label: String,
@@ -60,19 +84,73 @@ fun Field(
     placeholder: String = "",
     password: Boolean = false,
     keyboard: KeyboardType = KeyboardType.Text,
+    modifier: Modifier = Modifier,
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
-        label = { Text(label) },
-        placeholder = { Text(placeholder) },
-        singleLine = true,
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else keyboard),
-        colors = fieldColors(),
-        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 18.sp),
-        modifier = Modifier.fillMaxWidth(),
-    )
+    val pad = padActive()
+    var editing by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    val outer = remember { FocusRequester() }
+    val inner = remember { FocusRequester() }
+    val kb = LocalSoftwareKeyboardController.current
+
+    fun stopEditing() {
+        editing = false
+        kb?.hide()
+        outer.tryFocus()
+    }
+
+    LaunchedEffect(editing) {
+        if (editing) {
+            withFrameNanos { }
+            inner.tryFocus()
+            kb?.show()
+        }
+    }
+
+    Box(
+        modifier
+            .focusRequester(outer)
+            .onFocusChanged { focused = it.isFocused }
+            .focusProperties { canFocus = Gamepad.active.value && !editing }
+            .onKeyEvent { e ->
+                if (!e.isSelect()) return@onKeyEvent false
+                if (e.type == KeyEventType.KeyUp) editing = true
+                true
+            }
+            .focusable()
+            .then(if (focused && pad) Modifier.border(3.dp, Pal.Amber, RoundedCornerShape(8.dp)) else Modifier),
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onChange,
+            label = { Text(label) },
+            placeholder = { Text(placeholder) },
+            singleLine = true,
+            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (password) KeyboardType.Password else keyboard,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = {
+                if (editing) stopEditing() else defaultKeyboardAction(ImeAction.Done)
+            }),
+            colors = fieldColors(),
+            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 18.sp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(inner)
+                .focusProperties { canFocus = !Gamepad.active.value || editing }
+                .onFocusChanged { if (!it.isFocused && editing) editing = false }
+                .onPreviewKeyEvent { e ->
+                    if (editing && e.key == Key.ButtonB) {
+                        if (e.type == KeyEventType.KeyUp) stopEditing()
+                        true
+                    } else {
+                        false
+                    }
+                },
+        )
+    }
 }
 
 @Composable
@@ -85,6 +163,8 @@ fun SetupScreen(onDone: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val firstField = remember { FocusRequester() }
+    FocusWhenPad(firstField)
 
     Box(
         Modifier
@@ -109,7 +189,14 @@ fun SetupScreen(onDone: () -> Unit) {
                 fontSize = 16.sp,
             )
             Spacer(Modifier.height(20.dp))
-            Field("Home address", lan, { lan = it }, "http://192.168.1.20:8096", keyboard = KeyboardType.Uri)
+            Field(
+                "Home address",
+                lan,
+                { lan = it },
+                "http://192.168.1.20:8096",
+                keyboard = KeyboardType.Uri,
+                modifier = Modifier.focusRequester(firstField),
+            )
             Spacer(Modifier.height(10.dp))
             Field("Tailscale address", tail, { tail = it }, "http://100.x.y.z:8096", keyboard = KeyboardType.Uri)
             Spacer(Modifier.height(10.dp))

@@ -1,5 +1,6 @@
 package cloud.jefflab.sleepshuffle.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,14 +18,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cloud.jefflab.sleepshuffle.Gamepad
 import cloud.jefflab.sleepshuffle.Playback
 import cloud.jefflab.sleepshuffle.TimerSpec
 import cloud.jefflab.sleepshuffle.mixLabel
@@ -42,6 +48,12 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
     val lastKey = remember { prefs.lastSelection }
     val lastTimer = remember { TimerSpec.decode(prefs.lastTimer) }
     val lastValid = lastKey != null && (lastKey == Playback.ALL || shows.any { it.id == lastKey })
+
+    // Controller: start on "Same as last night", else the first show, else Settings.
+    val startFocus = remember { FocusRequester() }
+    val moreFocus = remember { FocusRequester() }
+    FocusWhenPad(startFocus, enabled = !timerSheet)
+    BackHandler(enabled = timerSheet) { timerSheet = false }
 
     BoxWithConstraints(
         Modifier
@@ -67,7 +79,11 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Sleep Shuffle", color = Pal.Faint, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                    TextLink("Settings", onClick = onSettings)
+                    TextLink(
+                        "Settings",
+                        if (shows.isEmpty()) Modifier.focusRequester(startFocus) else Modifier,
+                        onClick = onSettings,
+                    )
                 }
                 UpdateBanner(
                     Modifier
@@ -105,7 +121,7 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
                     val custom = timer.let { it !is TimerSpec.Minutes || it.minutes !in PRESET_MINUTES }
                     BigButton(
                         "More",
-                        Modifier.weight(1.2f),
+                        Modifier.weight(1.2f).focusRequester(moreFocus),
                         minHeight = 60.dp,
                         fontSize = 17.sp,
                         selected = custom,
@@ -114,8 +130,12 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
 
                 Spacer(Modifier.height(22.dp))
                 Label("Shuffle")
-                shows.forEach { show ->
-                    BigButton(show.name, Modifier.fillMaxWidth()) { onPlay(show.id, timer) }
+                shows.forEachIndexed { i, show ->
+                    val first = i == 0 && !lastValid
+                    BigButton(
+                        show.name,
+                        if (first) Modifier.fillMaxWidth().focusRequester(startFocus) else Modifier.fillMaxWidth(),
+                    ) { onPlay(show.id, timer) }
                     Spacer(Modifier.height(10.dp))
                 }
                 if (shows.size > 1) {
@@ -127,7 +147,7 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
                     Spacer(Modifier.height(10.dp))
                     BigButton(
                         "Same as last night",
-                        Modifier.fillMaxWidth(),
+                        Modifier.fillMaxWidth().focusRequester(startFocus),
                         sub = "${Playback.labelFor(lastKey)} · ${lastTimer.short()}",
                         minHeight = 100.dp,
                         fontSize = 24.sp,
@@ -146,6 +166,20 @@ fun HomeScreen(onPlay: (String, TimerSpec) -> Unit, onSettings: () -> Unit) {
                 },
                 onClose = { timerSheet = false },
             )
+        }
+    }
+
+    // Controller: after the timer sheet closes, land back on "More".
+    var sheetWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(timerSheet) {
+        if (timerSheet) {
+            sheetWasOpen = true
+        } else if (sheetWasOpen) {
+            sheetWasOpen = false
+            if (Gamepad.active.value) {
+                withFrameNanos { }
+                moreFocus.tryFocus()
+            }
         }
     }
 }

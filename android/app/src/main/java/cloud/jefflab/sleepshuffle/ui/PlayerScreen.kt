@@ -1,14 +1,16 @@
 package cloud.jefflab.sleepshuffle.ui
 
 import android.content.pm.ActivityInfo
+import android.view.KeyEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,10 +38,15 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -57,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import cloud.jefflab.sleepshuffle.Gamepad
 import cloud.jefflab.sleepshuffle.NowState
 import cloud.jefflab.sleepshuffle.Phase
 import cloud.jefflab.sleepshuffle.Playback
@@ -92,6 +100,130 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
 
     fun touched() {
         poke = System.currentTimeMillis()
+    }
+
+    // ---- Game controller
+    // Same rule as the RG SP: with nothing on screen, the first press only brings up the
+    // controls (or the unlock / +15 / ended options). B hides the controls rather than
+    // leaving the player; "Home" in the controls leaves on purpose.
+    val playFocus = remember { FocusRequester() }
+    val timerFocus = remember { FocusRequester() }
+    val infoFocus = remember { FocusRequester() }
+    val tryAgainFocus = remember { FocusRequester() }
+    val keepFocus = remember { FocusRequester() }
+    val unlockFocus = remember { FocusRequester() }
+    val plusFocus = remember { FocusRequester() }
+    var fadeArmed by remember { mutableStateOf(false) }
+    var restoreFocus by remember { mutableStateOf<FocusRequester?>(null) }
+    val fading = s.fade > 0f
+    LaunchedEffect(fading) { if (!fading) fadeArmed = false }
+
+    val segment = if (s.phase == Phase.Playing) {
+        s.segments.firstOrNull { position >= it.startMs && position < it.endMs - 1500 }
+    } else {
+        null
+    }
+
+    val onPadKey: (KeyEvent) -> Boolean = handler@{ e ->
+        if (e.action != KeyEvent.ACTION_DOWN || e.repeatCount != 0) return@handler false
+        if (timerSheet || infoSheet) return@handler false // sheets handle their own keys; B closes them
+        val back = e.keyCode == Gamepad.BACK
+        when (s.phase) {
+            Phase.Ended -> when {
+                !endedReveal -> {
+                    endedReveal = true
+                    true
+                }
+                back -> {
+                    endedReveal = false
+                    true
+                }
+                else -> false
+            }
+
+            Phase.Playing -> when {
+                locked -> {
+                    touched()
+                    when {
+                        !unlockHint -> {
+                            unlockHint = true
+                            true
+                        }
+                        back -> {
+                            unlockHint = false
+                            true
+                        }
+                        else -> false // hold A on "Hold to unlock"
+                    }
+                }
+
+                s.fade > 0f && !controlsVisible -> if (!fadeArmed) {
+                    fadeArmed = true
+                    true
+                } else {
+                    false
+                }
+
+                !controlsVisible -> {
+                    controlsVisible = true
+                    touched()
+                    true
+                }
+
+                else -> {
+                    touched()
+                    when (e.keyCode) {
+                        Gamepad.BACK -> {
+                            controlsVisible = false
+                            true
+                        }
+                        KeyEvent.KEYCODE_BUTTON_L1 -> {
+                            Playback.seekBy(-10_000)
+                            true
+                        }
+                        KeyEvent.KEYCODE_BUTTON_R1 -> {
+                            Playback.seekBy(10_000)
+                            true
+                        }
+                        KeyEvent.KEYCODE_BUTTON_START -> {
+                            Playback.togglePlay()
+                            true
+                        }
+                        KeyEvent.KEYCODE_BUTTON_X -> {
+                            val seg = segment
+                            if (seg != null) Playback.skipTo(seg.endMs)
+                            seg != null
+                        }
+                        else -> false
+                    }
+                }
+            }
+
+            else -> false
+        }
+    }
+    val padKey by rememberUpdatedState(onPadKey)
+    DisposableEffect(Unit) {
+        Gamepad.interceptor = { padKey(it) }
+        onDispose { Gamepad.interceptor = null }
+    }
+
+    val controlsUp = controlsVisible && !locked && s.phase == Phase.Playing && !timerSheet && !infoSheet
+    FocusWhenPad(playFocus, enabled = controlsUp, key = controlsVisible to s.phase)
+    FocusWhenPad(tryAgainFocus, enabled = s.phase == Phase.Error, key = s.phase)
+    FocusWhenPad(keepFocus, enabled = s.phase == Phase.Ended && endedReveal, key = endedReveal)
+    FocusWhenPad(unlockFocus, enabled = locked && unlockHint, key = unlockHint)
+    FocusWhenPad(plusFocus, enabled = fadeArmed, key = fadeArmed)
+    // After a sheet closes, go back to the button that opened it.
+    LaunchedEffect(timerSheet, infoSheet) {
+        val r = restoreFocus
+        if (!timerSheet && !infoSheet && r != null) {
+            restoreFocus = null
+            if (Gamepad.active.value) {
+                withFrameNanos { }
+                r.tryFocus()
+            }
+        }
     }
 
     // Poll the player twice a second for the clock and progress bar.
@@ -183,6 +315,10 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
+                        // Video surface only: keep controller focus on the Compose buttons.
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                         setShutterBackgroundColor(android.graphics.Color.BLACK)
                         setBackgroundColor(android.graphics.Color.BLACK)
                         setKeepContentOnPlayerReset(true)
@@ -239,7 +375,9 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(20.dp))
-                BigButton("Try again", Modifier.fillMaxWidth(), emphasis = true) { Playback.retryLast() }
+                BigButton("Try again", Modifier.fillMaxWidth().focusRequester(tryAgainFocus), emphasis = true) {
+                    Playback.retryLast()
+                }
                 Spacer(Modifier.height(10.dp))
                 BigButton("Home", Modifier.fillMaxWidth()) { onExit() }
             }
@@ -254,7 +392,12 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                 ) {
                     Text("Stopped by the sleep timer", color = Pal.Faint, fontSize = 17.sp)
                     Spacer(Modifier.height(16.dp))
-                    BigButton("Keep watching", Modifier.fillMaxWidth(), sub = "15 more minutes", emphasis = true) {
+                    BigButton(
+                        "Keep watching",
+                        Modifier.fillMaxWidth().focusRequester(keepFocus),
+                        sub = "15 more minutes",
+                        emphasis = true,
+                    ) {
                         endedReveal = false
                         Playback.keepWatching()
                     }
@@ -265,7 +408,6 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
 
             Phase.Playing -> {
                 val ep = s.episode
-                val segment = s.segments.firstOrNull { position >= it.startMs && position < it.endMs - 1500 }
 
                 if (controlsVisible && !locked) {
                     Controls(
@@ -279,12 +421,19 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                         timerText = timerStatus(s, remaining),
                         dimLevel = dimLevel,
                         rotationLocked = rotationLocked,
+                        playFocus = playFocus,
+                        timerFocus = timerFocus,
+                        infoFocus = infoFocus,
                         onAny = { touched() },
+                        onHome = onExit,
                         onBack10 = { Playback.seekBy(-10_000) },
                         onPlayPause = { Playback.togglePlay() },
                         onFwd10 = { Playback.seekBy(10_000) },
                         onNext = { Playback.nextRandom() },
-                        onTimer = { timerSheet = true },
+                        onTimer = {
+                            restoreFocus = timerFocus
+                            timerSheet = true
+                        },
                         onDim = {
                             dimLevel = (dimLevel + 1) % 4
                             Playback.prefs.dimLevel = dimLevel
@@ -301,7 +450,10 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                             locked = true
                             controlsVisible = false
                         },
-                        onInfo = { infoSheet = true },
+                        onInfo = {
+                            restoreFocus = infoFocus
+                            infoSheet = true
+                        },
                     )
                 }
 
@@ -333,7 +485,7 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                     ) {
                         Text("Touch is locked", color = Pal.Faint, fontSize = 15.sp)
                         Spacer(Modifier.height(8.dp))
-                        HoldButton("Hold to unlock", Modifier.fillMaxWidth()) {
+                        HoldButton("Hold to unlock", Modifier.fillMaxWidth().focusRequester(unlockFocus)) {
                             locked = false
                             unlockHint = false
                             controlsVisible = true
@@ -351,11 +503,14 @@ fun PlayerScreen(activity: ComponentActivity, onExit: () -> Unit) {
                         Spacer(Modifier.height(12.dp))
                         BigButton(
                             "+15 min",
-                            Modifier.width(260.dp),
+                            Modifier.width(260.dp).focusRequester(plusFocus),
                             minHeight = 120.dp,
                             fontSize = 30.sp,
                             emphasis = true,
-                        ) { Playback.extend() }
+                        ) {
+                            fadeArmed = false
+                            Playback.extend()
+                        }
                     }
                 }
             }
@@ -414,7 +569,11 @@ private fun Controls(
     timerText: String,
     dimLevel: Int,
     rotationLocked: Boolean,
+    playFocus: FocusRequester,
+    timerFocus: FocusRequester,
+    infoFocus: FocusRequester,
     onAny: () -> Unit,
+    onHome: () -> Unit,
     onBack10: () -> Unit,
     onPlayPause: () -> Unit,
     onFwd10: () -> Unit,
@@ -442,14 +601,19 @@ private fun Controls(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
-            Text(subtitle, color = Pal.Faint, fontSize = 15.sp, maxLines = 1)
-            Text(
-                title,
-                color = Pal.AmberDim,
-                fontSize = 20.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(subtitle, color = Pal.Faint, fontSize = 15.sp, maxLines = 1)
+                    Text(
+                        title,
+                        color = Pal.AmberDim,
+                        fontSize = 20.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextLink("Home", onClick = onHome)
+            }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -466,14 +630,14 @@ private fun Controls(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 BigButton("−10s", Modifier.weight(1f), fontSize = 19.sp, onClick = act(onBack10))
-                PlayPauseButton(playing, Modifier.weight(1.3f), act(onPlayPause))
+                PlayPauseButton(playing, Modifier.weight(1.3f).focusRequester(playFocus), act(onPlayPause))
                 BigButton("+10s", Modifier.weight(1f), fontSize = 19.sp, onClick = act(onFwd10))
                 BigButton("Next", Modifier.weight(1.2f), sub = "random", fontSize = 19.sp, onClick = act(onNext))
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val small = 60.dp
-                BigButton("Timer", Modifier.weight(1f), sub = s.timer.short(), minHeight = small, fontSize = 16.sp, onClick = act(onTimer))
+                BigButton("Timer", Modifier.weight(1f).focusRequester(timerFocus), sub = s.timer.short(), minHeight = small, fontSize = 16.sp, onClick = act(onTimer))
                 BigButton(
                     "Dim",
                     Modifier.weight(1f),
@@ -492,7 +656,7 @@ private fun Controls(
                     onClick = act(onRotate),
                 )
                 BigButton("Lock", Modifier.weight(1f), sub = "touch", minHeight = small, fontSize = 16.sp, onClick = act(onLock))
-                BigButton("Info", Modifier.weight(1f), sub = "episode", minHeight = small, fontSize = 16.sp, onClick = act(onInfo))
+                BigButton("Info", Modifier.weight(1f).focusRequester(infoFocus), sub = "episode", minHeight = small, fontSize = 16.sp, onClick = act(onInfo))
             }
         }
     }
@@ -513,11 +677,15 @@ private fun ProgressLine(fraction: Float) {
 @Composable
 private fun PlayPauseButton(playing: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(20.dp)
+    var focused by remember { mutableStateOf(false) }
+    val ring = focused && padActive()
     Box(
         modifier
             .heightIn(min = 80.dp)
             .clip(shape)
             .background(Pal.FillStrong)
+            .then(if (ring) Modifier.border(3.dp, Pal.Amber, shape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -544,12 +712,15 @@ private fun PlayPauseButton(playing: Boolean, modifier: Modifier, onClick: () ->
 @Composable
 private fun InfoSheet(s: NowState, onClose: () -> Unit) {
     val ep = s.episode
+    val closeFocus = remember { FocusRequester() }
+    FocusWhenPad(closeFocus)
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.96f))
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { }
-            .systemBarsPadding(),
+            .pointerInput(Unit) { detectTapGestures { } } // swallow taps meant for the player behind
+            .systemBarsPadding()
+            .trapFocus(),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Column(
@@ -577,7 +748,7 @@ private fun InfoSheet(s: NowState, onClose: () -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            BigButton("Close", Modifier.fillMaxWidth()) { onClose() }
+            BigButton("Close", Modifier.fillMaxWidth().focusRequester(closeFocus)) { onClose() }
         }
     }
 }
