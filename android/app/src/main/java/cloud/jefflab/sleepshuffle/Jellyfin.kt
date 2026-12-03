@@ -215,36 +215,41 @@ class JellyfinClient(private val prefs: Prefs) {
      */
     suspend fun measureBandwidth(): Long? = withContext(Dispatchers.IO) {
         val b = base ?: return@withContext null
-        var size = 500_000
+        var size = 1_000_000
         var result: Long? = null
         for (attempt in 0 until 2) {
             val (bytes, ms) = timedDownload("$b/Playback/BitrateTest?size=$size", deadlineMs = 3_000) ?: break
             if (bytes <= 0 || ms <= 0) break
             result = bytes * 8L * 1000L / ms
-            if (ms > 700) break // slow enough that this sample is already accurate
-            size = 5_000_000
+            if (ms > 1_000) break // a long enough sample to trust
+            size = 10_000_000 // fast link: measure again with more data (still capped at 3 s)
         }
         result
     }
 
+    /**
+     * Downloads [url] and returns (bytes, ms), timing from the first byte so connection setup
+     * and the server's response time don't count as slow bandwidth. Stops after [deadlineMs].
+     */
     private fun timedDownload(url: String, deadlineMs: Long): Pair<Long, Long>? {
         val conn = URL(url).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = 3000
             conn.readTimeout = deadlineMs.toInt()
             conn.setRequestProperty("Authorization", authHeader())
-            val start = System.nanoTime()
             if (conn.responseCode !in 200..299) return null
             var total = 0L
+            var start = 0L
             val buf = ByteArray(64 * 1024)
             conn.inputStream.use { input ->
                 while (true) {
                     val n = input.read(buf)
                     if (n < 0) break
-                    total += n
+                    if (start == 0L) start = System.nanoTime() else total += n
                     if ((System.nanoTime() - start) / 1_000_000 > deadlineMs) break
                 }
             }
+            if (start == 0L) return null
             total to ((System.nanoTime() - start) / 1_000_000).coerceAtLeast(1)
         } catch (e: Exception) {
             null
