@@ -32,7 +32,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
@@ -65,6 +72,7 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
 
     BackHandler { onBack() }
     val doneFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     FocusWhenPad(doneFocus)
 
     LaunchedEffect(Unit) {
@@ -96,6 +104,16 @@ fun SettingsScreen(onBack: () -> Unit, onSignedOut: () -> Unit) {
             Modifier
                 .widthIn(max = 600.dp)
                 .fillMaxWidth()
+                // Controller: L1/R1 jump 10 items, since the show list can be very long.
+                .onPreviewKeyEvent { e ->
+                    val dir = when (e.key) {
+                        Key.ButtonL1 -> FocusDirection.Up
+                        Key.ButtonR1 -> FocusDirection.Down
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    if (e.type == KeyEventType.KeyDown) repeat(10) { focusManager.moveFocus(dir) }
+                    true
+                }
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp),
         ) {

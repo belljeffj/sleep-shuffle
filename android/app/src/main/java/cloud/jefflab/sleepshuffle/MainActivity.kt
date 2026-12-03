@@ -2,7 +2,6 @@ package cloud.jefflab.sleepshuffle
 
 import android.graphics.Color
 import android.os.Bundle
-import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
@@ -59,7 +58,6 @@ class MainActivity : ComponentActivity() {
         if (!Gamepad.isControllerKey(event)) return super.dispatchKeyEvent(event)
         val e = Gamepad.normalize(event, Playback.prefs.swapAB)
         val code = e.keyCode
-        Log.d("SleepShuffleKeys", "${KeyEvent.keyCodeToString(code)} action=${e.action} rep=${e.repeatCount} active=${Gamepad.active.value} swallowed=$swallowed hook=${Gamepad.interceptor != null}")
 
         if (code in swallowed) {
             if (e.action == KeyEvent.ACTION_UP) swallowed.remove(code)
